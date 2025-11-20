@@ -1,181 +1,172 @@
-# helpers: OpenAI and SERP calls + Redis wrapper with fallback
+# utils.py
 import os
+import json
 import asyncio
 import time
 from collections import deque
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
+
 import httpx
 from dotenv import load_dotenv
 
 load_dotenv()
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-3.5-turbo")
 SERPAPI_KEY = os.getenv("SERPAPI_KEY")
 REDIS_URL = os.getenv("REDIS_URL")
-HISTORY_LIMIT = int(os.getenv("HISTORY_LIMIT") or 500)
+HISTORY_LIMIT = int(os.getenv("HISTORY_LIMIT", "500"))
 
-# --- OpenAI call (Chat Completions) ---
-async def call_chatgpt(query: str, system_prompt: Optional[str] = None) -> Dict[str, str]:
-    """
-    Calls OpenAI Chat Completions endpoint and returns a dict with 'summary' and 'full_text'.
-    - system_prompt: optional system-level instruction to make short summary first.
-    """
-    # If no OpenAI API key is configured, return an explanatory error response
-    if not OPENAI_API_KEY:
-        await asyncio.sleep(0.01)
-        return {
-            "summary": "Error: OPENAI_API_KEY not configured.",
-            "full_text": "Please set OPENAI_API_KEY in the backend .env and restart the server to enable live responses."
-        }
-
-    url = "https://api.openai.com/v1/chat/completions"
-    # We ask model to produce a short summary followed by detailed explanation in JSON-like format
-    system_prompt = system_prompt or (
-        "You are an assistant that first responds with a 1-2 sentence concise summary labeled SUMMARY, "
-        "then an expanded explanation labeled DETAILED. Provide the output in plain text."
-    )
-    headers = {"Authorization": f"Bearer {OPENAI_API_KEY}"}
-
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": f"User query: {query}\n\nReturn a short SUMMARY (1-2 sentences) then a DETAILED explanation."}
-    ]
-
-    payload = {
-        "model": "gpt-4o-mini",  # replace with your preferred model name if needed
-        "messages": messages,
-        "temperature": 0.2,
-        "max_tokens": 800
-    }
-
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        try:
-            resp = await client.post(url, json=payload, headers=headers)
-            resp.raise_for_status()
-        except httpx.HTTPStatusError as e:
-            print(f"OpenAI API error: {e.response.status_code} - {e.response.text}")
-            return {
-                "summary": "Error: Unable to get response from OpenAI. Check your API key and quota.",
-                "full_text": f"OpenAI API returned status {e.response.status_code}. Please verify your API key is valid and has available quota."
-            }
-        except Exception as e:
-            print(f"OpenAI request error: {e}")
-            return {
-                "summary": "Error: Unable to connect to OpenAI.",
-                "full_text": f"Connection error: {str(e)}"
-            }
-        j = resp.json()
-        text = j["choices"][0]["message"]["content"].strip()
-        # Try to split into summary/detailed heuristically
-        # If model follows instructions, we expect "SUMMARY:" then "DETAILED:" or similar.
-        lower = text.lower()
-        summary, detailed = None, None
-        # naive heuristics
-        if "summary" in lower and "detailed" in lower:
-            # try splitting by 'detailed'
-            try:
-                parts = text.split("\n")
-                # find first non-empty lines for summary until 'detailed' label
-                s_parts = []
-                d_parts = []
-                mode = "s"
-                for line in parts:
-                    if "detailed" in line.lower():
-                        mode = "d"
-                        continue
-                    if mode == "s":
-                        s_parts.append(line)
-                    else:
-                        d_parts.append(line)
-                summary = " ".join(p.strip() for p in s_parts if p.strip())
-                detailed = " ".join(p.strip() for p in d_parts if p.strip())
-            except Exception:
-                summary = None
-        if not summary:
-            # fallback: first sentence as summary
-            first_sentence = text.split(".")[0].strip()
-            summary = first_sentence + "." if first_sentence else text
-            detailed = text
-        return {"summary": summary, "full_text": detailed}
-
-# --- SerpAPI call ---
-async def call_serpapi(query: str, num: int = 4) -> List[Dict[str, Any]]:
-    """
-    Returns a list of {title, link, snippet, source} results. If SERPAPI_KEY not set, returns empty list.
-    """
-    if not SERPAPI_KEY:
-        # Simulate async operation with small delay
-        await asyncio.sleep(0.01)
-        return []
-    url = "https://serpapi.com/search.json"
-    params = {
-        "engine": "google",
-        "q": query,
-        "api_key": SERPAPI_KEY,
-        "num": num
-    }
-    try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            r = await client.get(url, params=params)
-            r.raise_for_status()
-            j = r.json()
-            results = []
-            # serpapi returns 'organic_results'
-            for item in j.get("organic_results", [])[:num]:
-                results.append({
-                    "title": item.get("title"),
-                    "link": item.get("link"),
-                    "snippet": item.get("snippet") or item.get("snippet"),
-                    "source": item.get("displayed_link") or item.get("link")
-                })
-            return results
-    except httpx.HTTPError as e:
-        print(f"SerpAPI error: {e}")
-        return []
-
-# --- History manager with Redis fallback ---
-# We'll attempt to use aioredis if REDIS_URL is set. Otherwise use in-memory dict of deques.
+# Redis async client (optional). We'll lazy-init to avoid import errors when not configured.
 redis_client = None
-try:
-    if REDIS_URL:
+
+async def init_redis():
+    global redis_client
+    if redis_client is not None:
+        return redis_client
+    if not REDIS_URL:
+        return None
+    try:
         import aioredis
-        redis_client = aioredis.from_url(REDIS_URL)
-except Exception:
-    redis_client = None
+        # If REDIS_URL missing scheme, try to add redis://
+        url = REDIS_URL
+        if not url.startswith("redis://") and not url.startswith("rediss://"):
+            url = "redis://" + url
+        redis_client = aioredis.from_url(url, encoding="utf-8", decode_responses=True)
+        # Test connection
+        await redis_client.ping()
+        return redis_client
+    except Exception as e:
+        # If Redis not available, keep None and fallback to memory
+        print("init_redis error:", e)
+        redis_client = None
+        return None
 
 # In-memory fallback
 _in_memory_history: Dict[str, deque] = {}
 
-async def append_history(user_id: str, item: dict):
-    """Append to Redis list (right push) with maxlen or in-memory deque fallback"""
-    item_with_ts = dict(item)
-    item_with_ts["stored_at"] = int(time.time())
-    if redis_client:
-        # store as JSON string
-        import json
+# ---------------- OpenAI chat via httpx ----------------
+OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
+
+async def call_chatgpt(messages: List[Dict[str,str]],
+                       model: str = None,
+                       temperature: float = 0.2,
+                       max_tokens: int = 600,
+                       timeout: float = 30.0) -> Dict[str, Any]:
+    """
+    Call OpenAI Chat Completion (async) via httpx.
+    Returns a dict { 'text': str, 'raw': dict, 'usage': {...} }
+    Raises an Exception on HTTP or API errors.
+    """
+    if model is None:
+        model = OPENAI_MODEL
+
+    if not OPENAI_API_KEY:
+        raise RuntimeError("OPENAI_API_KEY is not set in environment")
+
+    headers = {
+        "Authorization": f"Bearer {OPENAI_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    # attach project header when using a project-scoped key
+    OPENAI_PROJECT = os.getenv("OPENAI_PROJECT")  # new env var
+    if OPENAI_PROJECT:
+        headers["proj_dhK5LwtnXA57gAIOwF5BzIyz"] = OPENAI_PROJECT
+
+
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": float(temperature),
+        "max_tokens": int(max_tokens),
+        "n": 1,
+    }
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(OPENAI_API_URL, headers=headers, json=payload)
+        try:
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            # include response body for debugging
+            text = resp.text
+            raise RuntimeError(f"OpenAI API error: {resp.status_code} {text}") from e
+
+        j = resp.json()
+        # Extract assistant content safely (support different shapes)
+        try:
+            content = j["choices"][0]["message"]["content"]
+        except Exception:
+            # fallback: whole response to string
+            content = json.dumps(j)
+        usage = j.get("usage", {})
+        return {"text": content, "raw": j, "usage": usage}
+
+# ---------------- SerpAPI search (optional) ----------------
+async def call_serpapi(query: str, num: int = 4) -> List[Dict[str, str]]:
+    """
+    Use SerpAPI to fetch SERP results (title, link, snippet).
+    Returns [] if SERPAPI_KEY not configured.
+    """
+    if not SERPAPI_KEY:
+        return []
+    url = "https://serpapi.com/search.json"
+    params = {"engine":"google", "q": query, "api_key": SERPAPI_KEY, "num": num}
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        r = await client.get(url, params=params)
+        try:
+            r.raise_for_status()
+        except Exception as e:
+            print("SerpAPI error:", r.status_code, r.text)
+            return []
+        j = r.json()
+        results = []
+        for item in j.get("organic_results", [])[:num]:
+            results.append({
+                "title": item.get("title"),
+                "link": item.get("link"),
+                "snippet": item.get("snippet") or item.get("snippet_highlighted_words") or "",
+                "source": item.get("displayed_link") or item.get("link")
+            })
+        return results
+
+# ---------------- History helpers ----------------
+async def append_history(user_id: str, entry: Dict[str, Any]) -> None:
+    """
+    Append a JSON-serializable entry to the user's history.
+    Entry example: {"id": "...", "timestamp": 1234567, "query":"...", "summary":"...", "full_text":"..."}
+    """
+    # ensure basic fields
+    entry = dict(entry)
+    entry.setdefault("timestamp", int(time.time()))
+    entry.setdefault("id", f"{user_id}:{entry['timestamp']}")
+    # write to redis if available
+    r = await init_redis()
+    if r:
         key = f"history:{user_id}"
-        await redis_client.rpush(key, json.dumps(item_with_ts))
-        # trim to HISTORY_LIMIT
-        await redis_client.ltrim(key, -HISTORY_LIMIT, -1)
+        await r.rpush(key, json.dumps(entry))
+        # trim list to HISTORY_LIMIT
+        await r.ltrim(key, -HISTORY_LIMIT, -1)
     else:
         dq = _in_memory_history.setdefault(user_id, deque(maxlen=HISTORY_LIMIT))
-        dq.append(item_with_ts)
+        dq.append(entry)
 
-async def get_history(user_id: str, limit: int = 200, mode: str = "array") -> List[dict]:
+async def get_history(user_id: str, limit: int = 200, mode: str = "array") -> List[Dict]:
     """
-    mode: array (default) => oldest->newest
-          stack => newest->oldest
-          queue => oldest->newest (same as array)
+    Retrieve history.
+    mode: "array" (oldest->newest), "queue" (oldest->newest), "stack" (newest->oldest)
     """
-    if redis_client:
-        import json
+    r = await init_redis()
+    arr: List[Dict] = []
+    if r:
         key = f"history:{user_id}"
-        # fetch entire list (capped by limit)
-        vals = await redis_client.lrange(key, -limit, -1)
-        arr = [json.loads(v) for v in vals]
+        # LRANGE -limit -1 gets last `limit` items in chronological order (older->newer)
+        vals = await r.lrange(key, -limit, -1)
+        # if interpret bytes or strings
+        arr = [json.loads(v) if isinstance(v, str) else json.loads(v.decode("utf-8")) for v in vals]
     else:
         dq = _in_memory_history.get(user_id, deque())
         arr = list(dq)[-limit:]
+
     if mode == "stack":
         arr = list(reversed(arr))
     return arr

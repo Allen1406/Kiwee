@@ -65,18 +65,18 @@ export default function App() {
           </div>
         </div>
 
-        <aside className="space-y-3">
-          <div className="p-4 bg-slate-800 rounded-xl">
-            <div className="text-sm text-gray-400">Related Sites</div>
-            <div className="mt-3 space-y-2">
-              {sources.length === 0 && <div className="text-gray-500 text-sm">No related sites (SerpAPI not configured).</div>}
-              {sources.map((s) => (
-                <a key={s.link} href={s.link} target="_blank" rel="noreferrer" className="block p-3 bg-gray-900 rounded-md">
-                  <div className="font-medium">{s.title}</div>
-                  <div className="text-xs text-gray-400 mt-1">{s.snippet}</div>
-                  <div className="text-xs text-gray-500 mt-1">{s.source}</div>
-                </a>
-              ))}
+          <aside className="space-y-3">
+            <div className="p-4 bg-slate-800 rounded-xl">
+              <div className="text-sm text-gray-400">Related Sites</div>
+              <div className="mt-3 space-y-2">
+                {sources.length === 0 && <div className="text-gray-500 text-sm">No related sites (SerpAPI not configured).</div>}
+                {sources.map((s) => (
+                  <a key={s.link} href={s.link} target="_blank" rel="noreferrer" className="block p-3 bg-gray-900 rounded-md">
+                    <div className="font-medium">{s.title}</div>
+                    <div className="text-xs text-gray-400 mt-1">{s.snippet}</div>
+                    <div className="text-xs text-gray-500 mt-1">{s.source}</div>
+                  </a>
+                ))}
             </div>
           </div>
 

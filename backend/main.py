@@ -1,11 +1,13 @@
-from fastapi import FastAPI, HTTPException, Request, BackgroundTasks
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import Optional
+# main.py
 import os
 import time
-from utils import call_chatgpt, call_serpapi, append_history, get_history
+from typing import Optional, List, Dict, Any
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 from dotenv import load_dotenv
+from utils import call_chatgpt, call_serpapi, append_history, get_history
+
 load_dotenv()
 
 HOST = os.getenv("HOST", "127.0.0.1")
@@ -15,70 +17,79 @@ app = FastAPI(title="Kiwee Backend")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # change to your frontend domain in production
+    allow_origins=["*"],  # change for production
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# --------- Models ----------
-class QueryRequest(BaseModel):
-    q: str
-    user_id: Optional[str] = None
-
-class ExportRequest(BaseModel):
+class SearchRequest(BaseModel):
     user_id: str
-    format: Optional[str] = "json"  # json or csv
+    query: str
+    context: Optional[List[Dict[str,str]]] = None  # optional conversation context
 
-# --------- Routes ----------
-@app.post("/api/query")
-async def api_query(req: QueryRequest, background_tasks: BackgroundTasks):
-    if not req.q or not req.q.strip():
-        raise HTTPException(status_code=400, detail="Query required")
-    q = req.q.strip()
+class SearchResponse(BaseModel):
+    answer: str
+    sources: List[Dict[str,str]] = []
+    usage: Optional[Dict[str, Any]] = None
 
-    # call ChatGPT and SERPAPI concurrently
-    chat_task = call_chatgpt(q)
-    search_task = call_serpapi(q)
-    chat_res, search_res = await chat_task, await search_task
+@app.post("/api/search", response_model=SearchResponse)
+async def api_search(req: SearchRequest):
+    # Basic validation
+    if not req.query or not req.query.strip():
+        raise HTTPException(status_code=400, detail="Empty query")
 
-    # store history in background
-    if req.user_id:
-        item = {
-            "id": f"{int(time.time()*1000)}",
-            "timestamp": int(time.time()),
-            "query": q,
-            "summary": chat_res.get("summary"),
-            "full_text": chat_res.get("full_text"),
-            "sources": search_res
-        }
-        background_tasks.add_task(append_history, req.user_id, item)
+    # optionally fetch related links via SerpAPI (non-blocking)
+    serp_results = await call_serpapi(req.query, num=3)
 
-    return {
-        "summary": chat_res.get("summary"),
-        "full_text": chat_res.get("full_text"),
-        "sources": search_res
+    # build messages for OpenAI
+    system_msg = {
+        "role": "system",
+        "content": (
+            "You are Kiwee, a concise and helpful search assistant. Provide a 2-3 sentence summary, "
+            "followed by up to 4 bullet points with actionable details. If you use external facts, mention Sources."
+        )
     }
+    messages = [system_msg]
+    # include optional context (if provided)
+    if req.context:
+        for c in req.context:
+            # each context item should be {"role":"user"/"assistant","content": "..."}
+            messages.append(c)
+    messages.append({"role":"user", "content": req.query})
 
+    # call ChatGPT
+    try:
+        resp = await call_chatgpt(messages, model=None)  # uses default model from utils
+        answer = resp["text"]
+        usage = resp.get("usage", {})
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
-@app.get("/api/status")
-async def api_status():
-    """Return simple status information for health checks."""
-    return {"status": "ok"}
+    # store in history (non-blocking)
+    hist_entry = {
+        "query": req.query,
+        "summary": (answer.split("\n\n")[0] if answer else ""),
+        "full_text": answer,
+        "timestamp": int(time.time())
+    }
+    # append_history is async, but we don't want to block main response
+    # so schedule it in background using ensure_future
+    try:
+        asyncio_task = append_history(req.user_id, hist_entry)
+        # schedule it without awaiting
+        import asyncio
+        asyncio.create_task(asyncio_task)
+    except Exception:
+        # continue silently if append fails
+        pass
 
-@app.get("/api/history")
-async def api_history(user_id: str, mode: str = "array", limit: int = 200):
-    if not user_id:
-        raise HTTPException(status_code=400, detail="user_id required")
-    arr = await get_history(user_id=user_id, limit=limit, mode=mode)
-    return {"history": arr}
+    return {"answer": answer, "sources": serp_results, "usage": usage}
 
 @app.post("/api/export-history")
-async def export_history(req: ExportRequest):
-    # simple export: return history inline (for large exports, stream a file)
-    hist = await get_history(req.user_id, limit=10000, mode="array")
-    if req.format == "csv":
-        # build CSV string
+async def export_history(user_id: str, format: str = "json"):
+    hist = await get_history(user_id, limit=10000, mode="array")
+    if format == "csv":
         import csv, io
         output = io.StringIO()
         w = csv.writer(output)
